@@ -1,0 +1,129 @@
+// Cosign Info: widżet do aplikacji Scriptable.
+// Pobiera zaszyfrowaną listę zadań i odszyfrowuje ją na telefonie. Klucz leży w Pęku kluczy iPhone'a, nie w tym pliku.
+const OWNER = "%OWNER%", REPO = "%REPO%", KEY = "cosign-info-widget";
+
+// ---------- AES-256-GCM ----------
+const SBOX = (() => { const s = new Uint8Array(256); let p = 1, q = 1; do { p = (p ^ (p << 1) ^ (p & 128 ? 0x11b : 0)) & 255; q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 255; if (q & 128) q ^= 9; const x = q ^ (q << 1 | q >> 7) ^ (q << 2 | q >> 6) ^ (q << 3 | q >> 5) ^ (q << 4 | q >> 4); s[p] = (x ^ 0x63) & 255; } while (p !== 1); s[0] = 0x63; return s; })();
+const x2 = (a) => ((a << 1) ^ (a & 128 ? 0x1b : 0)) & 255;
+function expand(key) { const w = new Uint8Array(240); w.set(key); let rc = 1; for (let i = 32; i < 240; i += 4) { let t = [w[i - 4], w[i - 3], w[i - 2], w[i - 1]]; if (i % 32 === 0) { t = [SBOX[t[1]] ^ rc, SBOX[t[2]], SBOX[t[3]], SBOX[t[0]]]; rc = x2(rc); } else if (i % 32 === 16) t = t.map((b) => SBOX[b]); for (let j = 0; j < 4; j++) w[i + j] = w[i - 32 + j] ^ t[j]; } return w; }
+function block(w, inp) { let s = inp.map((b, i) => b ^ w[i]); for (let r = 1; r < 15; r++) { const t = new Uint8Array(16); for (let i = 0; i < 16; i++) t[i] = SBOX[s[(i + 4 * (i % 4)) % 16]]; if (r < 14) for (let c = 0; c < 16; c += 4) { const [a, b, d, e] = [t[c], t[c + 1], t[c + 2], t[c + 3]], all = a ^ b ^ d ^ e; t[c] = a ^ all ^ x2(a ^ b); t[c + 1] = b ^ all ^ x2(b ^ d); t[c + 2] = d ^ all ^ x2(d ^ e); t[c + 3] = e ^ all ^ x2(e ^ a); } s = t.map((b, i) => b ^ w[r * 16 + i]); } return s; }
+function ghash(H, chunks) { const words = (b, o) => [0, 4, 8, 12].map((k) => ((b[o + k] << 24) | (b[o + k + 1] << 16) | (b[o + k + 2] << 8) | b[o + k + 3]) >>> 0); const h = words(H, 0); let y = [0, 0, 0, 0]; for (const b of chunks) for (let o = 0; o < b.length; o += 16) { const x = words(b, o).map((v, i) => (v ^ y[i]) >>> 0), z = [0, 0, 0, 0], v = [...h]; for (let i = 0; i < 128; i++) { if ((x[i >> 5] >>> (31 - (i & 31))) & 1) for (let j = 0; j < 4; j++) z[j] ^= v[j]; const lsb = v[3] & 1; for (let j = 3; j > 0; j--) v[j] = (v[j] >>> 1) | ((v[j - 1] & 1) << 31); v[0] >>>= 1; if (lsb) v[0] ^= 0xe1000000; } y = z.map((q) => q >>> 0); } return Uint8Array.from(y.flatMap((q) => [q >>> 24, (q >>> 16) & 255, (q >>> 8) & 255, q & 255])); }
+function decrypt(key, name, blob) {
+  if (blob[0] !== 1) throw new Error("Nieznany format");
+  const w = expand(key), iv = blob.slice(1, 13), ct = blob.slice(13, -16), tag = blob.slice(-16), pad = (b) => { const o = new Uint8Array(Math.ceil(b.length / 16) * 16); o.set(b); return o; };
+  const ctr = (n) => { const b = new Uint8Array(16); b.set(iv); b[12] = n >>> 24; b[13] = n >>> 16; b[14] = n >>> 8; b[15] = n; return block(w, b); };
+  const aad = Uint8Array.from([...name].map((c) => c.charCodeAt(0))), len = new Uint8Array(16), v = new DataView(len.buffer); v.setUint32(4, aad.length * 8); v.setUint32(12, ct.length * 8);
+  const g = ghash(block(w, new Uint8Array(16)), [pad(aad), pad(ct), len]), e = ctr(1); let diff = 0; for (let i = 0; i < 16; i++) diff |= g[i] ^ e[i] ^ tag[i];
+  if (diff) throw new Error("Klucz nie pasuje");
+  const out = new Uint8Array(ct.length); for (let i = 0; i < ct.length; i += 16) { const k = ctr(2 + i / 16); for (let j = 0; j < 16 && i + j < ct.length; j++) out[i + j] = ct[i + j] ^ k[j]; }
+  const n = new DataView(out.buffer).getUint32(0); let hex = ""; for (const b of out.slice(4, 4 + n)) hex += "%" + (b + 256).toString(16).slice(1); return JSON.parse(decodeURIComponent(hex));
+}
+const fromB64 = (s) => Uint8Array.from(Data.fromBase64String(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4)).getBytes());
+
+// ---------- dane ----------
+async function load() {
+  const fm = FileManager.local(), file = fm.joinPath(fm.cacheDirectory(), "cosign-info.bin"); // w pamięci podręcznej tylko szyfrogram
+  let data, old = false;
+  for (const [url, headers] of [[`https://api.github.com/repos/${OWNER}/${REPO}/contents/widget?ref=data`, { Accept: "application/vnd.github.raw+json" }], [`https://raw.githubusercontent.com/${OWNER}/${REPO}/data/widget`, {}]]) {
+    try { const r = new Request(url); r.headers = headers; r.timeoutInterval = 10; const d = await r.load(); if (r.response.statusCode === 200) { data = d; break; } } catch (e) {}
+  }
+  if (data) fm.write(file, data); else if (fm.fileExists(file)) { data = fm.read(file); old = true; } else throw new Error("Brak połączenia");
+  return { ...decrypt(fromB64(Keychain.get(KEY)), "widget", Uint8Array.from(data.getBytes())), old };
+}
+
+// Grafiki z publicznej strony aplikacji, zapisane w telefonie na stałe.
+async function picture(name) {
+  const fm = FileManager.local(), dir = fm.joinPath(fm.libraryDirectory(), "cosign-info"), file = fm.joinPath(dir, name);
+  try {
+    if (!fm.fileExists(dir)) fm.createDirectory(dir, true);
+    if (!fm.fileExists(file)) { const r = new Request(`https://${OWNER}.github.io/${REPO}/icons/${name}`); r.timeoutInterval = 10; const i = await r.loadImage(); if (r.response.statusCode !== 200) return null; fm.writeImage(file, i); }
+    return fm.readImage(file);
+  } catch (e) { return null; }
+}
+
+// ---------- wygląd ----------
+const C = { ink: new Color("#ffffff"), soft: new Color("#c9d6e6"), dim: new Color("#9fb0c6"), running: new Color("#8ff0cb"), waiting: new Color("#ffd98a"), error: new Color("#ff9d9d"), done: new Color("#8ff0cb"), card: new Color("#0a1430", 0.62), line: new Color("#ffffff", 0.16) };
+const LABEL = { running: "Pracuje", waiting: "Czeka na Ciebie", done: "Gotowe", error: "Błąd" }, SYMBOL = { running: "ellipsis.circle.fill", waiting: "hand.raised.fill", done: "checkmark.circle.fill", error: "exclamationmark.triangle.fill" };
+const text = (s, t, size, color, weight = "regular", lines = 1) => { const x = s.addText(String(t)); x.font = Font[weight + "SystemFont"](size); x.textColor = color; x.lineLimit = lines; return x; };
+const icon = (s, name, size, color) => { const i = s.addImage(SFSymbol.named(name).image); i.imageSize = new Size(size, size); i.tintColor = color; return i; };
+const row = (p, gap = 6) => { const s = p.addStack(); s.layoutHorizontally(); s.centerAlignContent(); s.spacing = gap; return s; };
+const col = (p) => { const s = p.addStack(); s.layoutVertically(); return s; };
+const hour = (t) => { const d = new Date(t), p = (n) => String(n).padStart(2, "0"); return d.toDateString() === new Date().toDateString() ? `${p(d.getHours())}:${p(d.getMinutes())}` : `${d.getDate()}.${p(d.getMonth() + 1)}`; };
+// Przy trwającym zadaniu licznik, który tyka sam. Przy skończonym godzina, bo ona się nie starzeje.
+function when(p, c, size, color) { if (c.status === "running" || c.status === "waiting") { const d = p.addDate(new Date(c.at)); d.applyTimerStyle(); d.font = Font.mediumMonospacedSystemFont(size); d.textColor = color; d.lineLimit = 1; return d; } return text(p, hour(c.at), size, color); }
+function badge(p, c, size, label = LABEL[c.status]) { const s = row(p, 5); icon(s, SYMBOL[c.status], size + 1, C[c.status]); text(s, label, size, C[c.status], "semibold"); return s; }
+function brand(p, art, size) { if (art.logo) { const i = p.addImage(art.logo); i.imageSize = new Size(size, size); } else text(p, "Cosign", 13, C.ink, "semibold"); }
+
+function lockScreen(w, d, family, first) {
+  const head = !d.total ? "Wszystko gotowe" : first.status === "waiting" ? "Claude czeka" : "Claude pracuje", mark = !d.total ? "checkmark" : first.status === "waiting" ? "hand.raised.fill" : "ellipsis";
+  if (family === "accessoryInline") return text(w, d.total ? `${head}: ${first.title}` : head, 14, C.ink);
+  if (family === "accessoryCircular") { w.addAccessoryWidgetBackground = true; const s = col(w); const a = row(s); a.addSpacer(); icon(a, mark, 18, C.ink); a.addSpacer(); if (d.total) { const n = row(s); n.addSpacer(); text(n, d.total, 17, C.ink, "bold"); n.addSpacer(); } return; }
+  const h = row(w, 4); icon(h, mark, 12, C.ink); text(h, head, 13, C.ink, "bold"); h.addSpacer(); if (first && d.total) when(h, first, 12, C.ink);
+  if (first) { text(w, first.title, 14, C.ink, "medium"); if (first.note) text(w, first.note, 12, C.soft); }
+}
+function small(w, d, art, first) {
+  const h = row(w); brand(h, art, 28); h.addSpacer(); if (d.total > 1) { const n = row(h); n.backgroundColor = C.card; n.cornerRadius = 10; n.setPadding(2, 8, 2, 8); text(n, `+${d.total - 1}`, 12, C.ink, "semibold"); }
+  w.addSpacer();
+  text(w, first.title, 17, C.ink, "semibold", 2).minimumScaleFactor = 0.85; w.addSpacer(6);
+  const s = row(w, 6); badge(s, first, 12, first.status === "waiting" ? "Czeka" : undefined); s.addSpacer(); when(s, first, 12, C.soft).rightAlignText();
+}
+// Ile zadań skończono dzisiaj.
+const tally = (h, n) => { h.addSpacer(); icon(h, "checkmark", 11, C.done); text(h, `${n} dziś`, 13, C.ink, "medium"); };
+const rule = (p) => { const s = p.addStack(); s.size = new Size(0, 1); s.backgroundColor = C.line; s.addSpacer(); };
+function medium(w, d, art, first, today) {
+  const others = [...d.active, ...d.recent].filter((c) => c !== first).slice(0, 2), live = d.total > 0;
+  const h = row(w, 8); brand(h, art, 28); badge(h, first, 13); if (live) when(h, first, 13, C[first.status]); tally(h, today);
+  w.addSpacer();
+  text(w, first.title, 17, C.ink, "semibold").minimumScaleFactor = 0.85; if (first.note) { w.addSpacer(1); text(w, first.note, 12, C.soft); }
+  if (!others.length) return;
+  w.addSpacer(); rule(w); w.addSpacer(8);
+  others.forEach((c, i) => { if (i) w.addSpacer(5); const s = row(w, 7); icon(s, SYMBOL[c.status], 12, C[c.status]); text(s, c.title, 13, C.ink, "medium"); s.addSpacer(); when(s, c, 12, C.dim).rightAlignText(); });
+}
+function card(w, c, lines) {
+  const k = col(w); k.backgroundColor = C.card; k.cornerRadius = 16; k.setPadding(11, 13, 12, 13);
+  const t = row(k, 6); badge(t, c, 12); t.addSpacer(); when(t, c, 12, C.soft).rightAlignText(); k.addSpacer(4);
+  text(k, c.title, 16, C.ink, "semibold"); if (c.note) { k.addSpacer(2); text(k, c.note, 12, C.soft, "regular", lines); }
+}
+function large(w, d, art, first, today) {
+  const h = row(w, 8); brand(h, art, 30); text(h, !d.total ? "Wszystko gotowe" : first.status === "waiting" ? "Claude czeka na Ciebie" : "Claude pracuje", 17, C.ink, "semibold"); tally(h, today);
+  w.addSpacer(12);
+  // Gdy nic nie trwa, na karcie jest ostatni wynik.
+  const big = d.total ? d.active.slice(0, 2) : [first]; big.forEach((c, i) => { if (i) w.addSpacer(8); card(w, c, big.length === 1 ? 2 : 1); });
+  if (d.total > big.length) { w.addSpacer(6); text(w, `i jeszcze ${d.total - big.length}`, 12, C.dim); }
+  const list = d.recent.filter((c) => !big.includes(c)).slice(0, big.length === 2 ? 2 : d.total ? 3 : 4);
+  if (list.length) { w.addSpacer(12); text(w, d.total ? "Ostatnio skończone" : "Wcześniej", 12, C.dim, "medium"); w.addSpacer(7); }
+  list.forEach((c, i) => { if (i) w.addSpacer(8); const s = row(w, 9); s.topAlignContent(); icon(s, SYMBOL[c.status], 15, C[c.status]); const x = col(s), t = row(x, 6); text(t, c.title, 14, C.ink, "medium"); t.addSpacer(); text(t, hour(c.at), 12, C.dim); if (c.note) text(x, c.note, 12, C.soft); });
+  w.addSpacer();
+}
+function build(d, family, art) {
+  const w = new ListWidget(), first = d.active[0] ?? d.recent[0], today = d.finished.filter((t) => new Date(t).toDateString() === new Date().toDateString()).length;
+  w.refreshAfterDate = new Date(Date.now() + (d.total ? 5 : 15) * 60000);
+  if (family.startsWith("accessory")) { lockScreen(w, d, family, first); return w; }
+  if (art.back) w.backgroundImage = art.back; else { const g = new LinearGradient(); g.colors = [new Color("#0b1535"), new Color("#14466a")]; g.locations = [0, 1]; w.backgroundGradient = g; }
+  w.setPadding(15, 16, 15, 16);
+  if (!first) { const h = row(w); brand(h, art, 28); w.addSpacer(); text(w, "Nie ma jeszcze zadań", 17, C.ink, "semibold", 2); text(w, "Pojawią się, gdy napiszesz do Claude.", 12, C.soft, "regular", 2); return w; }
+  ({ small, medium }[family] ?? large)(w, d, art, first, today);
+  if (d.old && family !== "small") { w.addSpacer(4); text(w, "Brak połączenia, ostatnie znane dane", 11, C.dim); }
+  return w;
+}
+function message(t) { const w = new ListWidget(); w.backgroundColor = new Color("#0b1535"); text(w, "Cosign Info", 13, C.dim, "medium"); w.addSpacer(6); text(w, t, 15, C.ink, "medium", 5); w.refreshAfterDate = new Date(Date.now() + 15 * 60000); return w; }
+
+async function setup() {
+  const a = new Alert(); a.title = "Połącz widżet"; a.message = "W Cosign Info otwórz Ustawienia, Widżet i stuknij „Skopiuj klucz widżetu”. Potem wróć tutaj."; a.addAction("Wklej skopiowany klucz"); a.addCancelAction("Anuluj");
+  if (await a.presentAlert() !== 0) return false;
+  const k = (Pasteboard.paste() ?? "").trim(); if (!/^[\w-]{43}$/.test(k)) { const b = new Alert(); b.title = "To nie jest klucz widżetu"; b.message = "Skopiuj go jeszcze raz w Cosign Info."; b.addAction("OK"); await b.presentAlert(); return false; }
+  Keychain.set(KEY, k); Pasteboard.copyString(""); return true;
+}
+
+let widget;
+if (!Keychain.contains(KEY) && !config.runsInApp) widget = message("Otwórz ten skrypt w Scriptable, żeby połączyć widżet.");
+else if (Keychain.contains(KEY) || await setup()) {
+  try { const family = config.widgetFamily ?? "large", size = { small: "small", medium: "medium" }[family] ?? "large", lock = family.startsWith("accessory");
+    const [d, logo, back] = await Promise.all([load(), lock ? null : picture("widget-logo.png"), lock ? null : picture(`widget-${size}.jpg`)]);
+    widget = build(d, family, { logo, back }); } catch (e) {
+    if (e.message === "Klucz nie pasuje" && config.runsInApp) Keychain.remove(KEY); // następne uruchomienie poprosi o nowy klucz
+    widget = message(e.message === "Klucz nie pasuje" ? "Klucz już nie pasuje. Uruchom skrypt w Scriptable i wklej nowy." : "Nie udało się pobrać zadań. Spróbuję ponownie.");
+  }
+}
+if (widget) { if (config.runsInApp) await widget.presentLarge(); else Script.setWidget(widget); }
+Script.complete();
