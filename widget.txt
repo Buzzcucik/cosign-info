@@ -119,7 +119,7 @@ let widget;
 if (!Keychain.contains(KEY) && !config.runsInApp) widget = message("Otwórz ten skrypt w Scriptable, żeby połączyć widżet.");
 else if (Keychain.contains(KEY) || await setup()) {
   try { const family = config.widgetFamily ?? "large", size = { small: "small", medium: "medium" }[family] ?? "large", lock = family.startsWith("accessory");
-    const [d, logo, back] = await Promise.all([load(), lock ? null : picture("widget-logo.png"), lock ? null : picture(`widget-${size}.jpg`)]);
+    const [d, logo, back] = await Promise.all([load(), lock ? null : picture("widget-logo2.png"), lock ? null : picture(`widget-${size}.jpg`)]);
     widget = build(d, family, { logo, back }); } catch (e) {
     if (e.message === "Klucz nie pasuje" && config.runsInApp) Keychain.remove(KEY); // następne uruchomienie poprosi o nowy klucz
     widget = message(e.message === "Klucz nie pasuje" ? "Klucz już nie pasuje. Uruchom skrypt w Scriptable i wklej nowy." : "Nie udało się pobrać zadań. Spróbuję ponownie.");
